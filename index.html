@@ -54,7 +54,7 @@ pre{white-space:pre-wrap;font:inherit;margin:0}
 <div class="muted">MP4, en fazla 25 MB.</div>
 <pre id="analysis"></pre>
 </section>
-<section><h2>Videolar</h2><button id="refresh" class="sub">Yenile</button><div id="videos"></div></section>
+<section><h2>Videolar</h2><button id="refresh" class="sub">Yenile</button><div class="muted">Stok görüntüler: <a href="https://pixabay.com" style="color:#9db0ff">Pixabay</a></div><div id="videos"></div></section>
 <button id="update" class="sub">Sistem dosyalarını yeniden kur</button><button id="logout" class="sub">Çıkış</button>
 </div>
 </main>
@@ -153,19 +153,33 @@ JSON döndür: {{"konu":str,"title":str,"description":str,"hashtags":[str],"scen
         sys.exit("Senaryo boş geldi.")
     return s
 
+CACHE = {}  # Pixabay kuralı: arama sonuçları 24 saat önbellekte tutulur
+
+def search(q):
+    hit = CACHE.get(q)
+    if hit and time.time() - hit["t"] < 86400:
+        return hit["v"]
+    r = requests.get("https://pixabay.com/api/videos/", params={
+        "key": os.environ["PIXABAY_API_KEY"], "q": q[:100], "per_page": 30, "safesearch": "true"}, timeout=60)
+    if not r.ok:  # adres anahtarı içerdiği için loga yazdırılmaz
+        sys.exit(f"Pixabay hatası {r.status_code}: PIXABAY_API_KEY doğru mu?")
+    videos = []
+    for h in r.json().get("hits", []):
+        big, mid = h["videos"].get("large", {}), h["videos"].get("medium", {})
+        f = big if big.get("url") and 0 < big.get("size", 0) < 60_000_000 else mid
+        if f.get("url"):
+            videos.append({"id": h["id"], "url": f["url"], "dikey": f["height"] > f["width"]})
+    CACHE[q] = {"t": time.time(), "v": videos}
+    return videos
+
 def find_clip(query, used):
-    for q in (query, query.split()[0], "abstract background"):
-        r = requests.get("https://api.pexels.com/v1/videos/search",
-            headers={"Authorization": os.environ["PEXELS_API_KEY"]},
-            params={"query": q, "orientation": "portrait", "per_page": 15}, timeout=60)
-        r.raise_for_status()
-        videos = [v for v in r.json().get("videos", []) if v["id"] not in used]
-        random.shuffle(videos)
-        for v in videos:
-            files = [f for f in v["video_files"] if f.get("file_type") == "video/mp4" and f.get("height")]
-            if files:
-                used.add(v["id"])
-                return min(files, key=lambda f: abs(f["height"] - 1920))["link"]
+    for q in (query, query.split()[0], "nature"):
+        videos = [v for v in search(q.lower()) if v["id"] not in used]
+        if videos:
+            tall = [v for v in videos if v["dikey"]]
+            v = random.choice(tall or videos[:10])
+            used.add(v["id"])
+            return v["url"]
     sys.exit("Stok video bulunamadı: " + query)
 
 def duration(path):
@@ -247,6 +261,8 @@ def publish(video, script):
     data["videos"] = data["videos"][:KEEP]
     data["topics"] = (data["topics"] + [script.get("konu", script.get("title", ""))])[-200:]
     (out / "list.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    fresh = {q: c for q, c in CACHE.items() if time.time() - c["t"] < 86400}
+    (out / "cache.json").write_text(json.dumps(fresh), encoding="utf-8")
     run("git", "add", "-A", cwd=out)
     run("git", "-c", "user.name=studio", "-c", "user.email=studio@users.noreply.github.com",
         "commit", "-q", "-m", "videos", cwd=out)
@@ -257,17 +273,25 @@ def old_topics():
         return []
     return json.loads(subprocess.check_output(["git", "show", "FETCH_HEAD:list.json"]))["topics"]
 
+def load_cache():
+    r = subprocess.run(["git", "show", "FETCH_HEAD:cache.json"], capture_output=True, text=True)
+    if r.returncode == 0:
+        CACHE.update(json.loads(r.stdout))
+
 def main():
     sample = ROOT / "ornek.mp4"
     if not sample.exists():
         print("Henüz örnek video yok."); return
-    for k in ("GEMINI_API_KEY", "PEXELS_API_KEY"):
+    for k in ("GEMINI_API_KEY", "PIXABAY_API_KEY"):
         if not os.environ.get(k):
             sys.exit(f"{k} secret eksik.")
     cfg = json.loads((ROOT / "ayar.json").read_text()) if (ROOT / "ayar.json").exists() else {}
     voice = cfg.get("voice", "tr-TR-AhmetNeural")
     analysis = get_analysis(sample)
-    script = write_script(analysis, old_topics(), voice[:2])
+    topics = old_topics()
+    if topics:
+        load_cache()
+    script = write_script(analysis, topics, voice[:2])
     with tempfile.TemporaryDirectory() as tmp:
         publish(render(script, voice, Path(tmp)), script)
     print("Hazır:", script.get("title"))
@@ -301,7 +325,7 @@ jobs:
           python uret.py
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           GH_TOKEN: ${{ github.token }}
 </script>
 <script>
