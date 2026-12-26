@@ -50,8 +50,12 @@ pre{white-space:pre-wrap;font:inherit;margin:0}
 <option value="en-US-GuyNeural">İngilizce, erkek ses</option>
 <option value="en-US-JennyNeural">İngilizce, kadın ses</option>
 </select>
+<select id="sub">
+<option value="tr">Türkçe altyazı</option>
+<option value="en">İngilizce altyazı</option>
+</select>
 <button id="upload">Yükle ve analiz et</button>
-<div class="muted">MP4, en fazla 25 MB.</div>
+<div class="muted">MP4, en fazla 70 MB.</div>
 <pre id="analysis"></pre>
 </section>
 <section><h2>Videolar</h2><button id="refresh" class="sub">Yenile</button><div class="muted">Stok görüntüler: <a href="https://pixabay.com" style="color:#9db0ff">Pixabay</a></div><div id="videos"></div></section>
@@ -134,7 +138,7 @@ def get_analysis(sample):
     run("git", "push")
     return a
 
-def write_script(analysis, topics, lang):
+def write_script(analysis, topics, lang, sub):
     seconds = max(20, min(int(analysis.get("sure_saniye") or 35), 55))
     theme = random.choice(["bilim", "tarih", "psikoloji", "doğa", "uzay", "teknoloji", "hayvanlar",
         "coğrafya", "günlük hayat", "icatlar", "okyanus", "insan vücudu", "mimari", "yemek kültürü"])
@@ -147,8 +151,10 @@ Kurallar:
 - Yalnızca doğruluğundan emin olduğun bilgileri kullan; uydurma, abartma.
 - Anlatım dili: {"Türkçe" if lang == "tr" else "İngilizce"}. Toplam yaklaşık {seconds} saniye, 5-8 sahne.
 - İlk cümle merak uyandırsın.
+- title, description, hashtags ve text anlatım dilinde olsun.
+- "sub": o sahnenin altyazısı, {"Türkçe" if sub == "tr" else "İngilizce"} dilinde (anlatım aynı dildeyse text ile aynı).
 - "query": o sahne için stok video arama ifadesi, İngilizce, 1-3 somut kelime.
-JSON döndür: {{"konu":str,"title":str,"description":str,"hashtags":[str],"scenes":[{{"text":str,"query":str}}]}}"""}])
+JSON döndür: {{"konu":str,"title":str,"description":str,"hashtags":[str],"scenes":[{{"text":str,"sub":str,"query":str}}]}}"""}])
     if not s.get("scenes"):
         sys.exit("Senaryo boş geldi.")
     return s
@@ -221,7 +227,7 @@ def render(script, voice, work):
             with open(clip, "wb") as f:
                 for block in r.iter_content(1 << 20):
                     f.write(block)
-        (work / f"{i}.srt").write_text(srt(sc["text"], d), encoding="utf-8")
+        (work / f"{i}.srt").write_text(srt(sc.get("sub") or sc["text"], d), encoding="utf-8")
         style = "FontName=DejaVu Sans,FontSize=15,Bold=1,Outline=2,Alignment=2,MarginV=70"
         run("ffmpeg", "-y", "-v", "error", "-stream_loop", "-1", "-i", clip.name, "-i", audio.name,
             "-vf", f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,subtitles={i}.srt:force_style='{style}'",
@@ -291,7 +297,7 @@ def main():
     topics = old_topics()
     if topics:
         load_cache()
-    script = write_script(analysis, topics, voice[:2])
+    script = write_script(analysis, topics, voice[:2], cfg.get("sub", voice[:2]))
     with tempfile.TemporaryDirectory() as tmp:
         publish(render(script, voice, Path(tmp)), script)
     print("Hazır:", script.get("title"))
@@ -363,6 +369,15 @@ async function put(path,bytes){
   catch(e){if(e.status!==404)throw e}
   await gh(`/contents/${path}`,{method:"PUT",body:JSON.stringify({message:`panel: ${path}`,content:b64(bytes),sha})});
 }
+async function putBig(path,bytes){
+  const post=async(p,body,method="POST")=>(await gh(p,{method,body:JSON.stringify(body)})).json();
+  const blob=await post("/git/blobs",{content:b64(bytes),encoding:"base64"});
+  const head=(await (await gh(`/git/ref/heads/${cfg.branch}`)).json()).object.sha;
+  const base=(await (await gh(`/git/commits/${head}`)).json()).tree.sha;
+  const tree=await post("/git/trees",{base_tree:base,tree:[{path,mode:"100644",type:"blob",sha:blob.sha}]});
+  const commit=await post("/git/commits",{message:`panel: ${path}`,tree:tree.sha,parents:[head]});
+  await post(`/git/refs/heads/${cfg.branch}`,{sha:commit.sha},"PATCH");
+}
 async function raw(path){return gh(`/contents/${path}`,{accept:"application/vnd.github.raw+json"})}
 async function install(){
   say("Sistem dosyaları kuruluyor…");
@@ -413,9 +428,10 @@ async function showVideos(){
 function guard(fn){return async()=>{try{await fn()}catch(e){say(e.message)}}}
 async function openApp(){
   $("setup").hidden=$("login").hidden=true;$("app").hidden=false;
-  try{$("voice").value=(await (await raw("ayar.json")).json()).voice}catch(e){}
+  try{const s=await (await raw("ayar.json")).json();$("voice").value=s.voice;$("sub").value=s.sub||s.voice.slice(0,2)}catch(e){}
   refreshState();showAnalysis();showVideos();
 }
+const saveSettings=()=>put("ayar.json",enc.encode(JSON.stringify({voice:$("voice").value,sub:$("sub").value})));
 const dispatch=()=>gh(wf+"/dispatches",{method:"POST",body:JSON.stringify({ref:cfg.branch})});
 
 $("save").onclick=guard(async()=>{
@@ -449,14 +465,14 @@ $("now").onclick=guard(async()=>{
 $("upload").onclick=guard(async()=>{
   const f=$("file").files[0];
   if(!f)return say("Önce bir video seç.");
-  if(f.size>25*1024*1024)return say("Video 25 MB'tan büyük.");
-  say("Yükleniyor…");
-  await put("ayar.json",enc.encode(JSON.stringify({voice:$("voice").value})));
-  await put("ornek.mp4",new Uint8Array(await f.arrayBuffer()));
+  if(f.size>70*1024*1024)return say("Video 70 MB'tan büyük.");
+  say("Yükleniyor, büyük dosyada birkaç dakika sürebilir…");
+  await saveSettings();
+  await putBig("ornek.mp4",new Uint8Array(await f.arrayBuffer()));
   await gh(wf+"/enable",{method:"PUT"});await dispatch();
   say("Yüklendi; analiz ve ilk video hazırlanıyor. Otomatik üretim açıldı.");setTimeout(refreshState,4000);
 });
-$("voice").onchange=guard(async()=>{await put("ayar.json",enc.encode(JSON.stringify({voice:$("voice").value})));say("Ses kaydedildi.")});
+$("voice").onchange=$("sub").onchange=guard(async()=>{await saveSettings();say("Dil ayarı kaydedildi.")});
 $("refresh").onclick=()=>{refreshState();showAnalysis();showVideos()};
 $("update").onclick=guard(install);
 $("logout").onclick=()=>location.reload();
